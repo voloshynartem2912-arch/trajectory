@@ -5,7 +5,7 @@
   },
   "id": "voloshynartem2912-arch.trajectory",
   "name": "Trajectory",
-  "version": "v1.3.0",
+  "version": "v1.4.0",
   "developer": "voloshynartem2912-arch",
   "description": "Shows your future path and quietly fixes mistimed clicks",
   "settings": {
@@ -37,7 +37,7 @@
     },
     "max-shift": {
       "type": "int",
-      "default": 8,
+      "default": 6,
       "min": 1,
       "max": 12,
       "name": "Max click delay (steps)",
@@ -45,15 +45,15 @@
     },
     "lookahead": {
       "type": "int",
-      "default": 90,
+      "default": 40,
       "min": 10,
       "max": 240,
       "name": "Death check distance (steps)"
     },
     "rescue": {
       "type": "bool",
-      "default": true,
-      "name": "Rescue mode (hard)",
+      "default": false,
+      "name": "Rescue mode (experimental)",
       "description": "If you are about to die and pressing or releasing right now saves you, the mod does it for you"
     },
     "show-counter": {
@@ -61,6 +61,20 @@
       "default": true,
       "name": "Show counter",
       "description": "Shows checks / fixed / saves in the corner"
+    },
+    "late-fix": {
+      "type": "bool",
+      "default": true,
+      "name": "Late click fix",
+      "description": "If you clicked a bit too late, rewinds a few physics steps as if you clicked in time"
+    },
+    "late-max": {
+      "type": "int",
+      "default": 4,
+      "min": 1,
+      "max": 12,
+      "name": "Max rewind (steps)",
+      "description": "240 steps = 1 second"
     }
   }
 }

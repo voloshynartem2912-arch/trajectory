@@ -2,8 +2,10 @@
 
 Shows where your icon will go **if you click** (green) and **if you don't** (red).
 
-**Click fix:** when a click would kill you, the mod checks whether pressing a few physics steps later would save you, and quietly delays it.
+**Early click fix:** a click that would kill you is delayed by a few physics steps if that saves you.
 
-Settings: trajectory on/off and length, update rate, click fix on/off, max delay, death check distance.
+**Late click fix:** a click that came a bit too late rewinds a few physics steps, as if you clicked in time.
+
+Predictions only see walls, spikes and slopes (not orbs, portals or moving triggers), so busy levels can confuse it.
 
 Made with Claude. Trajectory code based on Eclipse Menu (EPL-2.0).

@@ -31,6 +31,12 @@ static bool rescueEnabled() {
 static bool counterEnabled() {
     return Mod::get()->getSettingValue<bool>("show-counter");
 }
+static bool lateEnabled() {
+    return Mod::get()->getSettingValue<bool>("late-fix");
+}
+static int lateMax() {
+    return (int)Mod::get()->getSettingValue<int64_t>("late-max");
+}
 static int trajInterval() {
     return (int)Mod::get()->getSettingValue<int64_t>("update-interval");
 }
@@ -130,12 +136,12 @@ class TrajectorySimulation {
 
     // счётчик на экране
     CCLabelBMFont* m_label = nullptr;
-    int m_checks = 0, m_fixes = 0, m_saves = 0;
+    int m_checks = 0, m_fixes = 0, m_lates = 0, m_saves = 0;
 
     void updateLabel() {
         if (!m_label) return;
         m_label->setVisible(counterEnabled());
-        m_label->setString(fmt::format("checks {}  fixed {}  saves {}", m_checks, m_fixes, m_saves).c_str());
+        m_label->setString(fmt::format("checks {}  early {}  late {}  saves {}", m_checks, m_fixes, m_lates, m_saves).c_str());
     }
 
     void sendButton(bool down) {
@@ -146,39 +152,67 @@ class TrajectorySimulation {
         m_bypass = false;
     }
 
-    // выживет ли игрок, если нажать/отпустить через shift шагов физики
-    bool survives(PlayerObject* base, bool down, int shift, int steps) {
-        auto ghost = m_player1;
-        auto pl = PlayLayer::get();
-        if (!ghost || !base || !pl) return true;
+    // подготовить призрака: скопировать состояние src и текущее состояние кнопки
+    void prepGhost(PlayerObject* g, PlayerObject* src, bool pressed) {
+        g->copyAttributes(src);
+        g->m_gravityMod = src->m_gravityMod;
+        pressed ? g->pushButton(PlayerButton::Jump) : g->releaseButton(PlayerButton::Jump);
+        g->m_isOnGround = src->m_isOnGround;
+        g->setVisible(false);
+    }
 
+    // прогнать призрака steps шагов; на шаге actionAt нажать/отпустить (-1 = не трогать)
+    bool run(PlayerObject* g, int steps, int actionAt, bool down) {
+        auto pl = PlayLayer::get();
         m_simulating = true;
         m_simulationDead = false;
-
-        ghost->copyAttributes(base);
-        ghost->m_gravityMod = base->m_gravityMod;
-        m_player1Pressed ? ghost->pushButton(PlayerButton::Jump)
-                         : ghost->releaseButton(PlayerButton::Jump);
-        ghost->m_isOnGround = base->m_isOnGround;
-
         bool dead = false;
         for (int i = 0; i < steps; i++) {
-            resetCollisionLog(ghost);
-            pl->checkCollisions(ghost, m_frameDt, false);
+            resetCollisionLog(g);
+            pl->checkCollisions(g, m_frameDt, false);
             if (m_simulationDead) { dead = true; break; }
-            if (i == shift) {
-                down ? ghost->pushButton(PlayerButton::Jump)
-                     : ghost->releaseButton(PlayerButton::Jump);
+            if (i == actionAt) {
+                down ? g->pushButton(PlayerButton::Jump) : g->releaseButton(PlayerButton::Jump);
             }
-            ghost->update(m_frameDt);
+            g->update(m_frameDt);
         }
-
         m_simulating = false;
         return !dead;
     }
 
+    // выживет ли игрок, если нажать/отпустить через shift шагов физики
+    bool survives(PlayerObject* base, bool down, int shift, int steps) {
+        if (!m_player1 || !base || !PlayLayer::get()) return true;
+        prepGhost(m_player1, base, m_player1Pressed);
+        return run(m_player1, steps, shift, down);
+    }
+
+    // --- откат для поздних кликов ---
+    static constexpr int HISTORY = 12;
+    std::vector<PlayerObject*> m_history;
+    int m_histPos = 0;
+    int m_histCount = 0;
+    int m_stepsSinceInput = 1000;
+
+    // найти момент в прошлом (1..N шагов назад), где этот клик спас бы.
+    // результат остаётся в призраке m_player1
+    bool findLateFix(bool down, int lookahead) {
+        if ((int)m_history.size() != HISTORY || !m_player2) return false;
+        int maxBack = std::min({lateMax(), m_histCount, m_stepsSinceInput, HISTORY});
+        for (int j = 1; j <= maxBack; j++) {
+            auto snap = m_history[(m_histPos - j + HISTORY) % HISTORY];
+            prepGhost(m_player1, snap, m_player1Pressed);
+            if (!run(m_player1, j, 0, down)) continue;           // умер бы во время перемотки
+            prepGhost(m_player2, m_player1, down);
+            if (!run(m_player2, lookahead, -1, down)) continue;   // всё равно умрёт дальше
+            return true;
+        }
+        return false;
+    }
+
 public:
     // 0 = клик и так нормальный (или спасти нельзя), >0 = на сколько шагов задержать
+    // >0 = задержать на столько шагов, 0 = пропустить как есть, -1 = поздний клик, откат найден
     int findShift(PlayerObject* base, bool down) {
         int steps = fixLookahead();
         m_checks++;
@@ -188,9 +222,34 @@ public:
             for (int k = 1; k <= maxShift; k++) {
                 if (survives(base, down, k, steps)) { result = k; m_fixes++; break; }
             }
+            if (result == 0 && lateEnabled() && findLateFix(down, steps)) {
+                result = -1;
+                m_lates++;
+            }
         }
         updateLabel();
         return result;
+    }
+
+    // перенести найденное «исправленное прошлое» на настоящего игрока
+    void applyLateFix(PlayerObject* real) {
+        bool visible = real->isVisible();
+        real->copyAttributes(m_player1);
+        real->setVisible(visible);
+        real->m_gravityMod = m_player1->m_gravityMod;
+        real->m_isOnGround = m_player1->m_isOnGround;
+    }
+
+    // запоминаем состояние перед каждым шагом
+    void recordHistory(PlayerObject* real) {
+        if ((int)m_history.size() != HISTORY) return;
+        m_history[m_histPos]->copyAttributes(real);
+        m_history[m_histPos]->m_gravityMod = real->m_gravityMod;
+        m_history[m_histPos]->m_isOnGround = real->m_isOnGround;
+        m_history[m_histPos]->setVisible(false);
+        m_histPos = (m_histPos + 1) % HISTORY;
+        if (m_histCount < HISTORY) m_histCount++;
+        if (m_stepsSinceInput < 1000) m_stepsSinceInput++;
     }
 
     bool isBypassing() const { return m_bypass; }
@@ -233,7 +292,7 @@ public:
         updateLabel();
     }
 
-    void onUserInput() { m_releaseAfter = -1; }
+    void onUserInput() { m_releaseAfter = -1; m_stepsSinceInput = 0; }
 
     // вызывается перед каждым шагом физики настоящего игрока
     void tickPending() {
@@ -267,7 +326,11 @@ public:
         node->setZOrder(pl->m_debugDrawNode->getZOrder());
         node->clear();
 
-        m_checks = m_fixes = m_saves = 0;
+        m_checks = m_fixes = m_lates = m_saves = 0;
+        m_histPos = m_histCount = 0;
+        m_stepsSinceInput = 1000;
+        m_history.clear();
+        for (int i = 0; i < HISTORY; i++) m_history.push_back(createGhost());
         m_releaseAfter = -1;
         auto win = CCDirector::get()->getWinSize();
         m_label = CCLabelBMFont::create("", "bigFont.fnt");
@@ -283,6 +346,7 @@ public:
     void quit() {
         m_pendingActive = false;
         m_label = nullptr;
+        m_history.clear();
         m_player1 = nullptr;
         m_player2 = nullptr;
     }
@@ -399,6 +463,7 @@ class $modify(TrajPO, PlayerObject) {
         if (pl && this == pl->m_player1 && !s_sim.isSimulating()) {
             s_sim.tickPending();
             s_sim.tickRescue();
+            s_sim.recordHistory(this);
         }
         PlayerObject::update(dt);
         if (PlayLayer::get() && !s_sim.isSimulating()) s_sim.setFrameDelta(dt);
@@ -419,23 +484,30 @@ class $modify(TrajBGL, GJBaseGameLayer) {
         bool ours = pl && static_cast<GJBaseGameLayer*>(pl) == this;
 
         if (ours && button == 1 && isPlayer1 && !s_sim.isBypassing() && !s_sim.isSimulating()) {
-            s_sim.onUserInput();
             // новый клик пришёл, пока старый ещё ждёт: старый отдаём сразу
             if (s_sim.hasPending()) s_sim.applyPending();
 
-            if (fixEnabled()) {
-                int shift = s_sim.findShift(pl->m_player1, down);
-                if (shift > 0) {
-                    log::info("click fix: {} delayed by {} steps", down ? "press" : "release", shift);
-                    s_sim.queue(down, shift);
-                    return;
-                }
+            int shift = fixEnabled() ? s_sim.findShift(pl->m_player1, down) : 0;
+            s_sim.onUserInput();
+
+            if (shift > 0) {
+                log::info("early {}: delayed by {} steps", down ? "press" : "release", shift);
+                s_sim.queue(down, shift);
+                return;
+            }
+            if (shift < 0) {
+                log::info("late {}: rolled back", down ? "press" : "release");
+                s_sim.handleButton(down, isPlayer1);
+                GJBaseGameLayer::handleButton(down, button, isPlayer1);
+                s_sim.applyLateFix(pl->m_player1);   // поверх: как будто нажал вовремя
+                return;
             }
         }
 
         if (button == 1) s_sim.handleButton(down, isPlayer1);
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
     }
+
     void flipGravity(PlayerObject* p, bool a, bool b) {
         if (s_sim.isSimulating()) return;
         GJBaseGameLayer::flipGravity(p, a, b);
