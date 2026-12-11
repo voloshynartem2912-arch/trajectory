@@ -1,11 +1,274 @@
+// Show Trajectory, перенесено из Eclipse Menu (Eclipse Public License 2.0)
 #include <Geode/Geode.hpp>
-#include <Geode/modify/MenuLayer.hpp>
+#include <Geode/modify/EffectGameObject.hpp>
+#include <Geode/modify/GameObject.hpp>
+#include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/modify/HardStreak.hpp>
+#include <Geode/modify/LevelEditorLayer.hpp>
+#include <Geode/modify/PlayerObject.hpp>
+#include <Geode/modify/PlayLayer.hpp>
+
 using namespace geode::prelude;
 
-class $modify(MenuLayer) {
-    bool init() {
-        if (!MenuLayer::init()) return false;
-        Notification::create("Mod works!", NotificationIcon::Success)->show();
-        return true;
+static bool trajEnabled() {
+    return Mod::get()->getSettingValue<bool>("show-trajectory");
+}
+static int trajIterations() {
+    return (int)Mod::get()->getSettingValue<int64_t>("iterations");
+}
+
+class TrajectorySimulation {
+    PlayerObject* m_player1 = nullptr;
+    PlayerObject* m_player2 = nullptr;
+    bool m_simulating = false;
+    bool m_simulationDead = false;
+    bool m_player1Pressed = false;
+    bool m_player2Pressed = false;
+    float m_frameDt = 1.f / 240.f;
+
+    void drawRect(CCRect const& r, ccColor4F c) {
+        CCPoint v[4] = {
+            {r.getMinX(), r.getMinY()}, {r.getMinX(), r.getMaxY()},
+            {r.getMaxX(), r.getMaxY()}, {r.getMaxX(), r.getMinY()}
+        };
+        getDrawNode()->drawPolygon(v, 4, {c.r, c.g, c.b, 0.f}, 0.25f, c);
+    }
+
+    void resetCollisionLog(PlayerObject* p) {
+        p->m_collisionLogTop->removeAllObjects();
+        p->m_collisionLogBottom->removeAllObjects();
+        p->m_collisionLogLeft->removeAllObjects();
+        p->m_collisionLogRight->removeAllObjects();
+    }
+
+    void iterate(PlayerObject* player, bool down, bool isPlayer2) {
+        player->setVisible(false);
+        m_simulationDead = false;
+        bool actionDone = false;
+        auto pl = PlayLayer::get();
+        int iterations = trajIterations();
+
+        for (int i = 0; i < iterations; i++) {
+            CCPoint from = player->getPosition();
+            resetCollisionLog(player);
+            pl->checkCollisions(player, m_frameDt, false);
+            if (m_simulationDead) break;
+
+            bool pressed = isPlayer2 ? m_player2Pressed : m_player1Pressed;
+            if (!actionDone && !pressed) {
+                actionDone = true;
+                down ? player->pushButton(PlayerButton::Jump)
+                     : player->releaseButton(PlayerButton::Jump);
+            }
+
+            player->update(m_frameDt);
+            getDrawNode()->drawSegment(
+                from, player->getPosition(), 0.65f,
+                down ? ccColor4F{0.f, 1.f, 0.1f, 1.f} : ccColor4F{1.f, 0.f, 0.1f, 1.f}
+            );
+        }
+
+        drawRect(player->getObjectRect(), {1.f, 0.f, 0.f, 1.f});
+        drawRect(player->getObjectRect(0.25f, 0.25f), {0.f, 1.f, 0.f, 1.f});
+    }
+
+    void runFor(PlayerObject* ghost, PlayerObject* base, bool down) {
+        if (!ghost || !base) return;
+        bool isPlayer2 = base == PlayLayer::get()->m_player2;
+
+        ghost->copyAttributes(base);
+        ghost->m_gravityMod = base->m_gravityMod;
+
+        if (isPlayer2 ? m_player2Pressed : m_player1Pressed) {
+            down ? ghost->pushButton(PlayerButton::Jump)
+                 : ghost->releaseButton(PlayerButton::Jump);
+        }
+        ghost->m_isOnGround = base->m_isOnGround;
+        iterate(ghost, down, isPlayer2);
+    }
+
+    PlayerObject* createGhost() {
+        auto pl = PlayLayer::get();
+        auto p = PlayerObject::create(1, 1, pl, pl, true);
+        p->setPosition({0, 105});
+        p->setVisible(false);
+        p->setID("trajectory-ghost"_spr);
+        pl->m_objectLayer->addChild(p);
+        return p;
+    }
+
+public:
+    CCDrawNode* getDrawNode() {
+        static CCDrawNode* node = nullptr;
+        if (!node) {
+            node = CCDrawNode::create();
+            node->retain();
+            node->m_bUseArea = false;
+            node->setID("trajectory-draw-node"_spr);
+        }
+        return node;
+    }
+
+    void init() {
+        auto pl = PlayLayer::get();
+        m_player1 = createGhost();
+        m_player2 = createGhost();
+        auto node = getDrawNode();
+        node->removeFromParent();
+        pl->m_debugDrawNode->getParent()->addChild(node);
+        node->setZOrder(pl->m_debugDrawNode->getZOrder());
+        node->clear();
+    }
+
+    void quit() {
+        m_player1 = nullptr;
+        m_player2 = nullptr;
+    }
+
+    bool isSimulating() const { return m_simulating; }
+
+    bool isSimulationDead(PlayerObject* p) {
+        if (m_simulating && (p == m_player1 || p == m_player2)) {
+            m_simulationDead = true;
+            return true;
+        }
+        return false;
+    }
+
+    void handleButton(bool down, bool player1) {
+        (player1 ? m_player1Pressed : m_player2Pressed) = down;
+    }
+
+    void simulate() {
+        auto pl = PlayLayer::get();
+        if (!pl || !m_player1) return;
+
+        auto node = getDrawNode();
+        node->clear();
+        if (!trajEnabled()) { node->setVisible(false); return; }
+        node->setVisible(true);
+
+        m_simulating = true;
+        runFor(m_player1, pl->m_player1, true);
+        runFor(m_player2, pl->m_player1, false);
+        if (pl->m_gameState.m_isDualMode) {
+            runFor(m_player2, pl->m_player2, true);
+            runFor(m_player1, pl->m_player2, false);
+        }
+        m_simulating = false;
+    }
+
+    void setFrameDelta(float dt) {
+        auto pl = PlayLayer::get();
+        if (pl && pl->m_gameState.m_timeWarp > 0.f)
+            m_frameDt = dt / pl->m_gameState.m_timeWarp;
+    }
+};
+
+static TrajectorySimulation s_sim;
+
+class $modify(TrajPL, PlayLayer) {
+    void setupHasCompleted() {
+        PlayLayer::setupHasCompleted();
+        s_sim.init();
+    }
+    void destroyPlayer(PlayerObject* player, GameObject* obj) {
+        if (obj != m_anticheatSpike && s_sim.isSimulationDead(player)) return;
+        PlayLayer::destroyPlayer(player, obj);
+    }
+    void playEndAnimationToPos(CCPoint p) {
+        if (s_sim.isSimulating()) return;
+        PlayLayer::playEndAnimationToPos(p);
+    }
+    void onQuit() {
+        PlayLayer::onQuit();
+        s_sim.quit();
+    }
+};
+
+class $modify(TrajLEL, LevelEditorLayer) {
+    bool init(GJGameLevel* level, bool unk) {
+        bool r = LevelEditorLayer::init(level, unk);
+        s_sim.quit();
+        return r;
+    }
+};
+
+class $modify(TrajHS, HardStreak) {
+    void addPoint(CCPoint p) {
+        if (s_sim.isSimulating()) return;
+        HardStreak::addPoint(p);
+    }
+};
+
+class $modify(TrajEGO, EffectGameObject) {
+    void triggerObject(GJBaseGameLayer* l, int id, std::vector<int> const* v) {
+        if (s_sim.isSimulating()) return;
+        EffectGameObject::triggerObject(l, id, v);
+    }
+};
+
+class $modify(TrajGO, GameObject) {
+    void playShineEffect() {
+        if (s_sim.isSimulating()) return;
+        GameObject::playShineEffect();
+    }
+};
+
+class $modify(TrajPO, PlayerObject) {
+    void playSpiderDashEffect(CCPoint from, CCPoint to) {
+        if (s_sim.isSimulating()) return;
+        PlayerObject::playSpiderDashEffect(from, to);
+    }
+    void incrementJumps() {
+        if (s_sim.isSimulating()) return;
+        PlayerObject::incrementJumps();
+    }
+    void update(float dt) {
+        PlayerObject::update(dt);
+        if (PlayLayer::get() && !s_sim.isSimulating()) s_sim.setFrameDelta(dt);
+    }
+    void ringJump(RingObject* ring, bool p) {
+        if (s_sim.isSimulating()) return;
+        PlayerObject::ringJump(ring, p);
+    }
+};
+
+class $modify(TrajBGL, GJBaseGameLayer) {
+    bool canBeActivatedByPlayer(PlayerObject* p, EffectGameObject* o) {
+        if (s_sim.isSimulating()) return false;
+        return GJBaseGameLayer::canBeActivatedByPlayer(p, o);
+    }
+    void handleButton(bool down, int button, bool isPlayer1) {
+        if (button == 1) s_sim.handleButton(down, isPlayer1);
+        GJBaseGameLayer::handleButton(down, button, isPlayer1);
+    }
+    void flipGravity(PlayerObject* p, bool a, bool b) {
+        if (s_sim.isSimulating()) return;
+        GJBaseGameLayer::flipGravity(p, a, b);
+    }
+    // во время симуляции не трогаем триггеры/порталы, только стены, шипы и склоны
+    void collisionCheckObjects(PlayerObject* player, std::vector<GameObject*>* vec, int count, float dt) {
+        if (s_sim.isSimulating()) {
+            std::vector<GameObject*> solid;
+            for (int i = 0; i < count; i++) {
+                auto obj = vec->at(i);
+                auto t = obj->m_objectType;
+                if (t == GameObjectType::Solid || t == GameObjectType::Hazard ||
+                    t == GameObjectType::AnimatedHazard || t == GameObjectType::Slope)
+                    solid.push_back(obj);
+            }
+            GJBaseGameLayer::collisionCheckObjects(player, &solid, (int)solid.size(), dt);
+            return;
+        }
+        GJBaseGameLayer::collisionCheckObjects(player, vec, count, dt);
+    }
+    void playerTouchedRing(PlayerObject* p, RingObject* r) {
+        if (s_sim.isSimulating()) return;
+        GJBaseGameLayer::playerTouchedRing(p, r);
+    }
+    void updateCamera(float dt) {
+        s_sim.simulate();
+        GJBaseGameLayer::updateCamera(dt);
     }
 };

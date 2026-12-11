@@ -3,7 +3,21 @@
   "gd": { "android": "2.2091" },
   "id": "voloshynartem2912-arch.trajectory",
   "name": "Trajectory",
-  "version": "v1.0.0",
+  "version": "v1.1.0",
   "developer": "voloshynartem2912-arch",
-  "description": "Trajectory + click helper"
+  "description": "Trajectory + click helper",
+  "settings": {
+    "show-trajectory": {
+      "type": "bool",
+      "default": true,
+      "name": "Show trajectory"
+    },
+    "iterations": {
+      "type": "int",
+      "default": 240,
+      "min": 10,
+      "max": 600,
+      "name": "Trajectory length (frames)"
+    }
+  }
 }
