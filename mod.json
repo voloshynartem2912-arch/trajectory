@@ -1,11 +1,13 @@
 {
   "geode": "6.1.0",
-  "gd": { "android": "2.2091" },
+  "gd": {
+    "android": "2.2091"
+  },
   "id": "voloshynartem2912-arch.trajectory",
   "name": "Trajectory",
-  "version": "v1.1.0",
+  "version": "v1.2.0",
   "developer": "voloshynartem2912-arch",
-  "description": "Trajectory + click helper",
+  "description": "Shows your future path and quietly fixes mistimed clicks",
   "settings": {
     "show-trajectory": {
       "type": "bool",
@@ -14,10 +16,39 @@
     },
     "iterations": {
       "type": "int",
-      "default": 240,
+      "default": 120,
       "min": 10,
       "max": 600,
       "name": "Trajectory length (frames)"
+    },
+    "update-interval": {
+      "type": "int",
+      "default": 2,
+      "min": 1,
+      "max": 4,
+      "name": "Update every N frames",
+      "description": "1 = most accurate, 2-4 = less lag"
+    },
+    "click-fix": {
+      "type": "bool",
+      "default": true,
+      "name": "Click fix",
+      "description": "Delays a click by a few physics steps if that saves you"
+    },
+    "max-shift": {
+      "type": "int",
+      "default": 4,
+      "min": 1,
+      "max": 12,
+      "name": "Max click delay (steps)",
+      "description": "240 steps = 1 second"
+    },
+    "lookahead": {
+      "type": "int",
+      "default": 60,
+      "min": 10,
+      "max": 240,
+      "name": "Death check distance (steps)"
     }
   }
 }

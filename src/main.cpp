@@ -16,6 +16,18 @@ static bool trajEnabled() {
 static int trajIterations() {
     return (int)Mod::get()->getSettingValue<int64_t>("iterations");
 }
+static bool fixEnabled() {
+    return Mod::get()->getSettingValue<bool>("click-fix");
+}
+static int fixMaxShift() {
+    return (int)Mod::get()->getSettingValue<int64_t>("max-shift");
+}
+static int fixLookahead() {
+    return (int)Mod::get()->getSettingValue<int64_t>("lookahead");
+}
+static int trajInterval() {
+    return (int)Mod::get()->getSettingValue<int64_t>("update-interval");
+}
 
 class TrajectorySimulation {
     PlayerObject* m_player1 = nullptr;
@@ -25,6 +37,7 @@ class TrajectorySimulation {
     bool m_player1Pressed = false;
     bool m_player2Pressed = false;
     float m_frameDt = 1.f / 240.f;
+    int m_frameCounter = 0;
 
     void drawRect(CCRect const& r, ccColor4F c) {
         CCPoint v[4] = {
@@ -48,8 +61,9 @@ class TrajectorySimulation {
         auto pl = PlayLayer::get();
         int iterations = trajIterations();
 
+        CCPoint from = player->getPosition();
+        auto color = down ? ccColor4F{0.f, 1.f, 0.1f, 1.f} : ccColor4F{1.f, 0.f, 0.1f, 1.f};
         for (int i = 0; i < iterations; i++) {
-            CCPoint from = player->getPosition();
             resetCollisionLog(player);
             pl->checkCollisions(player, m_frameDt, false);
             if (m_simulationDead) break;
@@ -62,11 +76,14 @@ class TrajectorySimulation {
             }
 
             player->update(m_frameDt);
-            getDrawNode()->drawSegment(
-                from, player->getPosition(), 0.65f,
-                down ? ccColor4F{0.f, 1.f, 0.1f, 1.f} : ccColor4F{1.f, 0.f, 0.1f, 1.f}
-            );
+            // рисуем отрезок раз в 4 кадра: меньше вершин, меньше нагрузка
+            if (i % 4 == 3) {
+                getDrawNode()->drawSegment(from, player->getPosition(), 0.65f, color);
+                from = player->getPosition();
+            }
         }
+        if (!from.equals(player->getPosition()))
+            getDrawNode()->drawSegment(from, player->getPosition(), 0.65f, color);
 
         drawRect(player->getObjectRect(), {1.f, 0.f, 0.f, 1.f});
         drawRect(player->getObjectRect(0.25f, 0.25f), {0.f, 1.f, 0.f, 1.f});
@@ -97,7 +114,83 @@ class TrajectorySimulation {
         return p;
     }
 
+    // --- коррекция кликов ---
+    bool m_pendingActive = false;
+    bool m_pendingDown = false;
+    int m_pendingSteps = 0;
+    bool m_bypass = false;
+
+    // выживет ли игрок, если нажать/отпустить через shift шагов физики
+    bool survives(PlayerObject* base, bool down, int shift, int steps) {
+        auto ghost = m_player1;
+        auto pl = PlayLayer::get();
+        if (!ghost || !base || !pl) return true;
+
+        m_simulating = true;
+        m_simulationDead = false;
+
+        ghost->copyAttributes(base);
+        ghost->m_gravityMod = base->m_gravityMod;
+        m_player1Pressed ? ghost->pushButton(PlayerButton::Jump)
+                         : ghost->releaseButton(PlayerButton::Jump);
+        ghost->m_isOnGround = base->m_isOnGround;
+
+        bool dead = false;
+        for (int i = 0; i < steps; i++) {
+            resetCollisionLog(ghost);
+            pl->checkCollisions(ghost, m_frameDt, false);
+            if (m_simulationDead) { dead = true; break; }
+            if (i == shift) {
+                down ? ghost->pushButton(PlayerButton::Jump)
+                     : ghost->releaseButton(PlayerButton::Jump);
+            }
+            ghost->update(m_frameDt);
+        }
+
+        m_simulating = false;
+        return !dead;
+    }
+
 public:
+    // 0 = клик и так нормальный (или спасти нельзя), >0 = на сколько шагов задержать
+    int findShift(PlayerObject* base, bool down) {
+        int steps = fixLookahead();
+        if (survives(base, down, 0, steps)) return 0;
+        int maxShift = fixMaxShift();
+        for (int k = 1; k <= maxShift; k++) {
+            if (survives(base, down, k, steps)) return k;
+        }
+        return 0;
+    }
+
+    bool isBypassing() const { return m_bypass; }
+    bool hasPending() const { return m_pendingActive; }
+
+    void queue(bool down, int steps) {
+        m_pendingActive = true;
+        m_pendingDown = down;
+        m_pendingSteps = steps;
+    }
+
+    void clearPending() { m_pendingActive = false; }
+
+    // отправить отложенный клик в игру как обычный
+    void applyPending() {
+        auto pl = PlayLayer::get();
+        if (!m_pendingActive || !pl) return;
+        m_pendingActive = false;
+        m_bypass = true;
+        pl->handleButton(m_pendingDown, 1, true);
+        m_bypass = false;
+    }
+
+    // вызывается перед каждым шагом физики настоящего игрока
+    void tickPending() {
+        if (!m_pendingActive) return;
+        if (m_pendingSteps <= 0) applyPending();
+        else m_pendingSteps--;
+    }
+
     CCDrawNode* getDrawNode() {
         static CCDrawNode* node = nullptr;
         if (!node) {
@@ -121,6 +214,7 @@ public:
     }
 
     void quit() {
+        m_pendingActive = false;
         m_player1 = nullptr;
         m_player2 = nullptr;
     }
@@ -144,9 +238,13 @@ public:
         if (!pl || !m_player1) return;
 
         auto node = getDrawNode();
-        node->clear();
-        if (!trajEnabled()) { node->setVisible(false); return; }
+        if (!trajEnabled()) { node->clear(); node->setVisible(false); return; }
         node->setVisible(true);
+
+        // пересчитываем не каждый кадр, старая линия остаётся на экране
+        int interval = trajInterval();
+        if (interval > 1 && (m_frameCounter++ % interval) != 0) return;
+        node->clear();
 
         m_simulating = true;
         runFor(m_player1, pl->m_player1, true);
@@ -183,6 +281,10 @@ class $modify(TrajPL, PlayLayer) {
     void onQuit() {
         PlayLayer::onQuit();
         s_sim.quit();
+    }
+    void resetLevel() {
+        s_sim.clearPending();
+        PlayLayer::resetLevel();
     }
 };
 
@@ -225,6 +327,9 @@ class $modify(TrajPO, PlayerObject) {
         PlayerObject::incrementJumps();
     }
     void update(float dt) {
+        auto pl = PlayLayer::get();
+        if (pl && this == pl->m_player1 && !s_sim.isSimulating())
+            s_sim.tickPending();
         PlayerObject::update(dt);
         if (PlayLayer::get() && !s_sim.isSimulating()) s_sim.setFrameDelta(dt);
     }
@@ -240,6 +345,23 @@ class $modify(TrajBGL, GJBaseGameLayer) {
         return GJBaseGameLayer::canBeActivatedByPlayer(p, o);
     }
     void handleButton(bool down, int button, bool isPlayer1) {
+        auto pl = PlayLayer::get();
+        bool ours = pl && static_cast<GJBaseGameLayer*>(pl) == this;
+
+        if (ours && button == 1 && isPlayer1 && !s_sim.isBypassing() && !s_sim.isSimulating()) {
+            // новый клик пришёл, пока старый ещё ждёт: старый отдаём сразу
+            if (s_sim.hasPending()) s_sim.applyPending();
+
+            if (fixEnabled()) {
+                int shift = s_sim.findShift(pl->m_player1, down);
+                if (shift > 0) {
+                    log::info("click fix: {} delayed by {} steps", down ? "press" : "release", shift);
+                    s_sim.queue(down, shift);
+                    return;
+                }
+            }
+        }
+
         if (button == 1) s_sim.handleButton(down, isPlayer1);
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
     }
