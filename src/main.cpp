@@ -25,6 +25,12 @@ static int fixMaxShift() {
 static int fixLookahead() {
     return (int)Mod::get()->getSettingValue<int64_t>("lookahead");
 }
+static bool rescueEnabled() {
+    return Mod::get()->getSettingValue<bool>("rescue");
+}
+static bool counterEnabled() {
+    return Mod::get()->getSettingValue<bool>("show-counter");
+}
 static int trajInterval() {
     return (int)Mod::get()->getSettingValue<int64_t>("update-interval");
 }
@@ -119,6 +125,26 @@ class TrajectorySimulation {
     bool m_pendingDown = false;
     int m_pendingSteps = 0;
     bool m_bypass = false;
+    int m_rescueTick = 0;
+    int m_releaseAfter = -1; // авто-отпускание после спасительного нажатия
+
+    // счётчик на экране
+    CCLabelBMFont* m_label = nullptr;
+    int m_checks = 0, m_fixes = 0, m_saves = 0;
+
+    void updateLabel() {
+        if (!m_label) return;
+        m_label->setVisible(counterEnabled());
+        m_label->setString(fmt::format("checks {}  fixed {}  saves {}", m_checks, m_fixes, m_saves).c_str());
+    }
+
+    void sendButton(bool down) {
+        auto pl = PlayLayer::get();
+        if (!pl) return;
+        m_bypass = true;
+        pl->handleButton(down, 1, true);
+        m_bypass = false;
+    }
 
     // выживет ли игрок, если нажать/отпустить через shift шагов физики
     bool survives(PlayerObject* base, bool down, int shift, int steps) {
@@ -155,12 +181,16 @@ public:
     // 0 = клик и так нормальный (или спасти нельзя), >0 = на сколько шагов задержать
     int findShift(PlayerObject* base, bool down) {
         int steps = fixLookahead();
-        if (survives(base, down, 0, steps)) return 0;
-        int maxShift = fixMaxShift();
-        for (int k = 1; k <= maxShift; k++) {
-            if (survives(base, down, k, steps)) return k;
+        m_checks++;
+        int result = 0;
+        if (!survives(base, down, 0, steps)) {
+            int maxShift = fixMaxShift();
+            for (int k = 1; k <= maxShift; k++) {
+                if (survives(base, down, k, steps)) { result = k; m_fixes++; break; }
+            }
         }
-        return 0;
+        updateLabel();
+        return result;
     }
 
     bool isBypassing() const { return m_bypass; }
@@ -179,16 +209,41 @@ public:
         auto pl = PlayLayer::get();
         if (!m_pendingActive || !pl) return;
         m_pendingActive = false;
-        m_bypass = true;
-        pl->handleButton(m_pendingDown, 1, true);
-        m_bypass = false;
+        sendButton(m_pendingDown);
     }
+
+    // жёсткий режим: если ты сейчас умрёшь, а смена нажатия спасает, мод жмёт сам
+    void tryRescue() {
+        auto pl = PlayLayer::get();
+        if (!pl || !m_player1 || m_pendingActive) return;
+
+        if (m_releaseAfter >= 0) {
+            if (m_releaseAfter-- == 0 && m_player1Pressed) sendButton(false);
+            return;
+        }
+        if (++m_rescueTick % 4 != 0) return;
+
+        int steps = 40;
+        bool cur = m_player1Pressed;
+        if (survives(pl->m_player1, cur, -1, steps)) return;      // и так живёшь
+        if (!survives(pl->m_player1, !cur, 0, steps)) return;     // не спасти
+        sendButton(!cur);
+        if (!cur) m_releaseAfter = 8;  // спасительный тап, а не вечное удержание
+        m_saves++;
+        updateLabel();
+    }
+
+    void onUserInput() { m_releaseAfter = -1; }
 
     // вызывается перед каждым шагом физики настоящего игрока
     void tickPending() {
         if (!m_pendingActive) return;
         if (m_pendingSteps <= 0) applyPending();
         else m_pendingSteps--;
+    }
+
+    void tickRescue() {
+        if (rescueEnabled()) tryRescue();
     }
 
     CCDrawNode* getDrawNode() {
@@ -211,10 +266,23 @@ public:
         pl->m_debugDrawNode->getParent()->addChild(node);
         node->setZOrder(pl->m_debugDrawNode->getZOrder());
         node->clear();
+
+        m_checks = m_fixes = m_saves = 0;
+        m_releaseAfter = -1;
+        auto win = CCDirector::get()->getWinSize();
+        m_label = CCLabelBMFont::create("", "bigFont.fnt");
+        m_label->setScale(0.3f);
+        m_label->setAnchorPoint({0.f, 1.f});
+        m_label->setPosition({6.f, win.height - 6.f});
+        m_label->setOpacity(160);
+        m_label->setID("trajectory-counter"_spr);
+        pl->addChild(m_label, 1000);
+        updateLabel();
     }
 
     void quit() {
         m_pendingActive = false;
+        m_label = nullptr;
         m_player1 = nullptr;
         m_player2 = nullptr;
     }
@@ -328,8 +396,10 @@ class $modify(TrajPO, PlayerObject) {
     }
     void update(float dt) {
         auto pl = PlayLayer::get();
-        if (pl && this == pl->m_player1 && !s_sim.isSimulating())
+        if (pl && this == pl->m_player1 && !s_sim.isSimulating()) {
             s_sim.tickPending();
+            s_sim.tickRescue();
+        }
         PlayerObject::update(dt);
         if (PlayLayer::get() && !s_sim.isSimulating()) s_sim.setFrameDelta(dt);
     }
@@ -349,6 +419,7 @@ class $modify(TrajBGL, GJBaseGameLayer) {
         bool ours = pl && static_cast<GJBaseGameLayer*>(pl) == this;
 
         if (ours && button == 1 && isPlayer1 && !s_sim.isBypassing() && !s_sim.isSimulating()) {
+            s_sim.onUserInput();
             // новый клик пришёл, пока старый ещё ждёт: старый отдаём сразу
             if (s_sim.hasPending()) s_sim.applyPending();
 
