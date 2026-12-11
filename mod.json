@@ -1,0 +1,9 @@
+{
+  "geode": "4.0.0",
+  "gd": { "android": "2.2074" },
+  "id": "voloshynartem2912-arch.trajectory",
+  "name": "Trajectory",
+  "version": "v1.0.0",
+  "developer": "voloshynartem2912-arch",
+  "description": "Trajectory + click helper"
+}
